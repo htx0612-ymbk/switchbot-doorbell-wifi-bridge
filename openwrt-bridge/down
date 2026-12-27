@@ -1,0 +1,53 @@
+#!/bin/sh
+D=/etc/doorbell99
+[ -f "$D/config.env" ] && . "$D/config.env"
+WAN_IFACE="${WAN_IFACE:-eth0}"
+VLAN_ID="${VLAN_ID:-99}"
+RADIO_AP_IFACE="${RADIO_AP_IFACE:-ra0}"
+RADIO_STA_IFACE="${RADIO_STA_IFACE:-apcli0}"
+IPC_SSID="${IPC_SSID:-IPC_XXXX}"
+VLAN_IFACE="${WAN_IFACE}.${VLAN_ID}"
+
+cd /tmp/bell580 || exit
+test -f active || exit 0
+mkdir reverting 2>/dev/null || exit
+trap 'rmdir reverting 2>/dev/null' EXIT
+
+if [ -f radio ]; then
+    if [ -z "$(ip -4 addr show dev "$RADIO_STA_IFACE")" ] && [ ! -e "/sys/class/net/$RADIO_STA_IFACE/master" ] &&
+       { iwconfig "$RADIO_STA_IFACE" 2>/dev/null | grep -q "ESSID:\"$IPC_SSID\"" ||
+         [ "$(cat "/sys/class/net/$RADIO_STA_IFACE/carrier")" = 0 ]; }; then
+        iwpriv "$RADIO_STA_IFACE" set ApCliEnable=0 >/dev/null 2>&1
+        iwpriv "$RADIO_STA_IFACE" set ApCliBssid=00:00:00:00:00:00 >/dev/null 2>&1
+        iwpriv "$RADIO_STA_IFACE" set ApCliSsid= >/dev/null 2>&1
+        iwpriv "$RADIO_STA_IFACE" set ApCliWPAPSK="$(head -c 24 /dev/urandom | base64)" >/dev/null 2>&1
+        iwpriv "$RADIO_STA_IFACE" set ApCliEnable=0 >/dev/null 2>&1
+        orig=$(cat original 2>/dev/null || true)
+        now=$(iwconfig "$RADIO_AP_IFACE" 2>/dev/null | awk -F'Channel:' 'NF>1{print $2+0;exit}')
+        if [ "$now" = "$(cat target 2>/dev/null || true)" ] && [ "$orig" != "$now" ]; then
+            case "$orig" in 1|2|3|4|5|6|7|8|9|10|11|12|13) iwpriv "$RADIO_AP_IFACE" set "Channel=$orig";; esac
+        fi
+    fi
+    rm -f radio
+fi
+
+if [ -f tcowned ]; then
+    if tc filter show dev "$RADIO_STA_IFACE" ingress | grep -q 'Redirect to device db-air'; then
+        tc filter del dev "$RADIO_STA_IFACE" parent ffff: protocol arp pref 190 2>/dev/null || :
+        tc filter del dev "$RADIO_STA_IFACE" parent ffff: protocol ip pref 191 2>/dev/null || :
+    fi
+    if [ -z "$(tc filter show dev "$RADIO_STA_IFACE" ingress 2>/dev/null)" ] && tc qdisc show dev "$RADIO_STA_IFACE" | grep -q 'qdisc ingress '; then
+        tc qdisc del dev "$RADIO_STA_IFACE" ingress 2>/dev/null || :
+    fi
+    rm -f tcowned
+fi
+
+if [ -e "/sys/class/net/$VLAN_IFACE" ]; then ip link del "$VLAN_IFACE"; fi
+if [ -e /sys/class/net/db-ins ]; then ip link del db-ins; fi
+if [ -e /sys/class/net/br-db99 ]; then ip link del br-db99 type bridge; fi
+
+nft delete table bridge db580mat 2>/dev/null || :
+nft delete table bridge db580mon 2>/dev/null || :
+nft delete table bridge db580 2>/dev/null || :
+rm -f active runtime.nft
+date >reverted

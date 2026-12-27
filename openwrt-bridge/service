@@ -1,0 +1,156 @@
+#!/bin/sh
+# OpenWrt / GL-MT3000 (MediaTek OEM Wi-Fi driver) isolated VLAN L2 MAC-NAT bridge supervisor.
+# Bridges an outdoor VLAN-tagged AP SSID (IPC_XXXX) to the SwitchBot Indoor Monitor's private SoftAP.
+umask 077
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+D=/etc/doorbell99
+W=/tmp/bell580
+[ -f "$D/config.env" ] || { logger -t doorbell99 "missing $D/config.env"; exit 1; }
+. "$D/config.env"
+
+VLAN_IFACE="${WAN_IFACE}.${VLAN_ID}"
+MONITOR_BSSID_LC="$(printf '%s' "$MONITOR_BSSID" | tr 'A-F' 'a-f')"
+
+if [ ! -d "$W" ]; then mkdir -m 700 "$W" || exit 1; fi
+[ ! -L "$W" ] && [ "$(ls -ldn "$W" | awk '{print $1,$3}')" = 'drwx------ 0' ] || exit 1
+cd "$W" || exit 1
+
+state() {
+    [ "$(cat status 2>/dev/null)" != "$1" ] || return 0
+    printf '%s\n' "$1" > status
+    logger -t doorbell99 "$1"
+}
+
+channel() { iwconfig "$RADIO_AP_IFACE" 2>/dev/null | awk -F'Channel:' 'NF>1{print $2+0;exit}'; }
+
+monitor() {
+    iwpriv "$RADIO_AP_IFACE" get_site_survey 2>/dev/null | \
+        awk -v ssid="$IPC_SSID" -v bssid="$MONITOR_BSSID_LC" \
+        '$3==ssid && tolower($4)==bssid && $5~/WPA2PSK/ {print $2+0;exit}'
+}
+
+is_channel() { case "$1" in 1|2|3|4|5|6|7|8|9|10|11|12|13) return 0;; *) return 1;; esac; }
+
+uplink_ok() {
+    [ "$(cat "/sys/class/net/$WAN_IFACE/carrier" 2>/dev/null)" = 1 ]
+}
+
+joined() {
+    [ "$(cat "/sys/class/net/$RADIO_STA_IFACE/carrier" 2>/dev/null)" = 1 ] &&
+    iwconfig "$RADIO_STA_IFACE" 2>/dev/null | grep -qi "Access Point: $MONITOR_BSSID"
+}
+
+idle() {
+    [ -z "$(ip -4 addr show dev "$RADIO_STA_IFACE" 2>/dev/null)" ] &&
+    [ ! -e "/sys/class/net/$RADIO_STA_IFACE/master" ] &&
+    [ "$(cat "/sys/class/net/$RADIO_STA_IFACE/carrier" 2>/dev/null)" = 0 ] &&
+    [ -z "$(tc qdisc show dev "$RADIO_STA_IFACE" | grep -E 'ingress|clsact')" ] &&
+    [ ! -e "/sys/class/net/$VLAN_IFACE" ] && [ ! -e /sys/class/net/br-db99 ] &&
+    [ ! -e /sys/class/net/db-ins ] && [ ! -e /sys/class/net/db-air ] &&
+    [ -z "$(nft list tables | grep db580)" ]
+}
+
+isolated() {
+    [ -e "/sys/class/net/br-db99/brif/$VLAN_IFACE" ] && [ -e /sys/class/net/br-db99/brif/db-ins ] &&
+    [ "$(ls /sys/class/net/br-db99/brif | wc -l)" = 2 ] &&
+    [ ! -e "/sys/class/net/$RADIO_STA_IFACE/master" ] &&
+    [ "$(cat "/sys/class/net/$RADIO_STA_IFACE/address")" = "$(cat sta)" ] &&
+    [ -z "$(ip -4 addr show dev "$RADIO_STA_IFACE"; ip -4 addr show dev "$VLAN_IFACE"; ip -4 addr show dev br-db99)" ] &&
+    [ "$(tc filter show dev "$RADIO_STA_IFACE" ingress | grep -c 'Redirect to device db-air')" = 2 ] &&
+    tc filter show dev db-air ingress | grep -q "Redirect to device $RADIO_STA_IFACE" &&
+    nft list chain bridge db580 dinput 2>/dev/null | grep -q 'drop' &&
+    nft list chain bridge db580mat te 2>/dev/null | grep -q 'ether saddr set'
+}
+
+preflight() {
+    uplink_ok && idle && is_channel "$(channel)"
+}
+
+healthy() { isolated && joined && uplink_ok && [ "$(channel)" = "$(cat target)" ]; }
+
+if [ "${1:-}" = check ]; then
+    isolated && echo isolated
+    joined && echo associated
+    uplink_ok && echo uplink-ready
+    echo "channel=$(channel) monitor=$(monitor)"
+    exit 0
+fi
+
+owned=0
+shutdown() {
+    trap - TERM INT EXIT
+    if [ "$owned" = 1 ]; then sh "$D/down"; fi
+    state stopped
+}
+trap 'exit 0' TERM INT
+trap shutdown EXIT
+
+while :; do
+    state waiting-for-uplink
+    while ! preflight; do sleep 10; done
+    sleep 5
+    preflight || continue
+
+    wanted=$(monitor)
+    if ! is_channel "$wanted"; then
+        iwpriv "$RADIO_AP_IFACE" set "SiteSurvey=$IPC_SSID" >/dev/null 2>&1 || :
+        sleep 6
+        wanted=$(monitor)
+    fi
+    if ! is_channel "$wanted"; then
+        state monitor-not-visible
+        sleep 120
+        continue
+    fi
+
+    preflight || continue
+    channel >original
+    is_channel "$(cat original)" || continue
+    echo "$wanted" >target
+    state starting
+    owned=1
+    if ! sh "$D/up"; then
+        sh "$D/down"
+        owned=0
+        state setup-failed
+        sleep 180
+        continue
+    fi
+
+    wait_count=0
+    while [ "$wait_count" -lt 15 ]; do
+        uplink_ok && isolated || break
+        if healthy; then break; fi
+        wait_count=$((wait_count+1))
+        sleep 3
+    done
+
+    if ! healthy; then
+        sh "$D/down"
+        owned=0
+        state rolled-back
+        sleep 180
+        continue
+    fi
+
+    state active
+    misses=0
+    while [ -f active ]; do
+        sleep 5
+        isolated || break
+        if [ "$(cat "/sys/class/net/$RADIO_STA_IFACE/carrier")" = 1 ]; then joined || break; fi
+        if ! uplink_ok || ! joined || [ "$(channel)" != "$(cat target)" ]; then
+            misses=$((misses+1))
+            [ "$misses" -lt 9 ] || break
+        else
+            misses=0
+        fi
+    done
+
+    sh "$D/down"
+    owned=0
+    state waiting-after-rollback
+    sleep 60
+done

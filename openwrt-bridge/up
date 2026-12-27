@@ -1,0 +1,82 @@
+#!/bin/sh
+set -eu
+umask 077
+D=/etc/doorbell99
+. "$D/config.env"
+
+VLAN_IFACE="${WAN_IFACE}.${VLAN_ID}"
+DOORBELL_MAC_LC="$(printf '%s' "$DOORBELL_WIFI_MAC" | tr 'A-F' 'a-f')"
+
+cd /tmp/bell580 || exit
+test ! -e active
+for n in db-ins db-air br-db99 "$VLAN_IFACE"; do test ! -e "/sys/class/net/$n"; done
+test ! -e "/sys/class/net/$RADIO_STA_IFACE/master"
+test "$(cat "/sys/class/net/$RADIO_STA_IFACE/carrier")" = 0
+test -z "$(tc qdisc show dev "$RADIO_STA_IFACE" | grep -E 'ingress|clsact' || true)"
+test -z "$(ip -4 addr show dev "$RADIO_STA_IFACE")"
+test -z "$(nft list tables | grep db580 || true)"
+test -s "$D/monitor.key"
+
+cat "/sys/class/net/$RADIO_STA_IFACE/address" >sta
+grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' sta
+grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' <<EOF
+$DOORBELL_MAC_LC
+EOF
+
+sed -e "s/@STATION@/$(cat sta)/g" \
+    -e "s/@VLAN_IFACE@/$VLAN_IFACE/g" \
+    -e "s/@DOORBELL_MAC@/$DOORBELL_MAC_LC/g" \
+    -e "s/@DOORBELL_IP@/$DOORBELL_IP/g" \
+    -e "s/@DOORBELL_BCAST@/$DOORBELL_BCAST/g" \
+    "$D/filter.nft.in" >runtime.nft
+
+nft -c -f runtime.nft
+touch active
+nft -f runtime.nft
+
+ip link add db-ins type veth peer name db-air
+ip link add br-db99 type bridge stp_state 0 forward_delay 0
+ip link set dev br-db99 address 02:db:58:09:90:01
+ip link add link "$WAN_IFACE" name "$VLAN_IFACE" type vlan id "$VLAN_ID"
+
+for x in "$VLAN_IFACE" br-db99 db-ins db-air; do
+  echo 1 > "/proc/sys/net/ipv6/conf/$x/disable_ipv6"
+  echo 0 > "/proc/sys/net/ipv4/conf/$x/forwarding"
+done
+
+ip link set dev "$VLAN_IFACE" master br-db99
+ip link set dev db-ins master br-db99
+
+tc qdisc add dev db-air ingress
+tc filter add dev db-air parent ffff: protocol all pref 190 u32 match u32 0 0 action mirred egress redirect dev "$RADIO_STA_IFACE"
+
+tc qdisc add dev "$RADIO_STA_IFACE" ingress
+touch tcowned
+tc filter add dev "$RADIO_STA_IFACE" parent ffff: protocol arp pref 190 u32 match u32 0 0 action mirred egress redirect dev db-air
+tc filter add dev "$RADIO_STA_IFACE" parent ffff: protocol ip pref 191 u32 match u32 0 0 action mirred egress redirect dev db-air
+
+ip link set dev db-air up
+ip link set dev db-ins up
+ip link set dev br-db99 up
+ip link set dev "$VLAN_IFACE" up
+
+test "$(tc filter show dev "$RADIO_STA_IFACE" ingress | grep -c 'Redirect to device db-air')" = 2
+test -z "$(ip -4 addr show dev br-db99)"
+test -z "$(ip -4 addr show dev "$VLAN_IFACE")"
+test "$(cat "/sys/class/net/$RADIO_STA_IFACE/carrier")" = 0
+
+touch radio
+iwpriv "$RADIO_STA_IFACE" set ApCliEnable=0
+iwpriv "$RADIO_STA_IFACE" set ApCliAuthMode=WPA2PSK
+iwpriv "$RADIO_STA_IFACE" set ApCliEncrypType=AES
+iwpriv "$RADIO_STA_IFACE" set "ApCliSsid=$IPC_SSID"
+iwpriv "$RADIO_STA_IFACE" set "ApCliBssid=$MONITOR_BSSID"
+read -r key < "$D/monitor.key"
+iwpriv "$RADIO_STA_IFACE" set "ApCliWPAPSK=$key" >/dev/null 2>&1
+unset key
+
+if [ "$(cat original)" != "$(cat target)" ]; then
+  iwpriv "$RADIO_AP_IFACE" set "Channel=$(cat target)"
+  sleep 2
+fi
+iwpriv "$RADIO_STA_IFACE" set ApCliEnable=1

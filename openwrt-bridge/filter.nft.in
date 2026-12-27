@@ -1,0 +1,34 @@
+table bridge db580 {
+ chain dinput {
+  type filter hook input priority -220; policy accept;
+  iifname "@VLAN_IFACE@" counter drop
+  iifname "db-ins" counter drop
+ }
+ chain doutput {
+  type filter hook output priority -220; policy accept;
+  oifname "@VLAN_IFACE@" counter drop
+  oifname "db-ins" counter drop
+ }
+ chain dfwd {
+  type filter hook forward priority -220; policy accept;
+  iifname "@VLAN_IFACE@" oifname "db-ins" ether saddr @DOORBELL_MAC@ ether type arp counter accept
+  iifname "@VLAN_IFACE@" oifname "db-ins" ether saddr @DOORBELL_MAC@ ether type ip ip saddr @DOORBELL_IP@ counter accept
+  iifname "db-ins" oifname "@VLAN_IFACE@" ether type arp counter accept
+  iifname "db-ins" oifname "@VLAN_IFACE@" ether type ip ip daddr { @DOORBELL_IP@, @DOORBELL_BCAST@, 255.255.255.255 } counter accept
+  iifname "db-ins" oifname "@VLAN_IFACE@" ether type ip ip daddr 224.0.0.0/4 counter accept
+  iifname { "@VLAN_IFACE@", "db-ins" } counter drop
+  oifname { "@VLAN_IFACE@", "db-ins" } counter drop
+ }
+}
+table bridge db580mat {
+ chain tr {
+  type filter hook prerouting priority -300; policy accept;
+  iifname "db-ins" ether daddr @STATION@ ether type arp arp daddr ether @STATION@ arp daddr ether set @DOORBELL_MAC@ counter
+  iifname "db-ins" ether daddr @STATION@ ether daddr set @DOORBELL_MAC@ counter
+ }
+ chain te {
+  type filter hook postrouting priority 300; policy accept;
+  oifname "db-ins" ether type arp arp saddr ether set @STATION@ counter
+  oifname "db-ins" ether saddr set @STATION@ counter
+ }
+}
